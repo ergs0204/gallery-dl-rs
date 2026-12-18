@@ -92,7 +92,22 @@ fn extract(http: &Http, url: Url) -> Events<'_> {
             let csrf = http.cookie(&endpoint, "csrftoken").unwrap_or_default();
             let headers =
                 http.browser_headers(&[("X-IG-App-ID", APP_ID), ("X-CSRFToken", csrf.as_str())]);
-            let response = http.json_with(&endpoint, &headers).await?;
+            let (status, body) = http.get_status(&endpoint, &headers).await?;
+            let response: Value = if status == 404 {
+                let fallback = http.api(&format!("{ROOT}/api/v1/text_feed/{pk}/replies/"))?;
+                let feed = http.json_with(&fallback, &[
+                    ("User-Agent", "Mozilla/5.0"),
+                    ("X-IG-App-ID", APP_ID),
+                    ("X-CSRFToken", csrf.as_str()),
+                ]).await?;
+                let media = containing_post(&feed, &code)
+                    .ok_or_else(|| error("Threads post not found or not public"))?;
+                serde_json::json!({"items": [media]})
+            } else if status == 200 {
+                serde_json::from_str(&body).map_err(|_| error("Threads returned invalid media JSON"))?
+            } else {
+                return Err(error(format!("Threads media query returned HTTP {status}")));
+            };
             if response.get("message").and_then(Value::as_str) == Some("login_required") {
                 return Err(error("Threads authentication required"));
             }
@@ -151,6 +166,12 @@ fn extract(http: &Http, url: Url) -> Events<'_> {
             &SITE, http, &POST, files,
         )))
     })
+}
+
+fn containing_post<'a>(feed: &'a Value, code: &str) -> Option<&'a Value> {
+    feed.pointer("/containing_thread/thread_items")?.as_array()?.iter()
+        .filter_map(|item| item.get("post"))
+        .find(|post| post.get("code").and_then(Value::as_str) == Some(code))
 }
 
 /// Only follow an explicit IG post preview whose shortcode matches the inline
@@ -476,6 +497,30 @@ mod tests {
     use super::*;
     use crate::sites::testing::{html, http, json as reply, keywords, media, serve};
     use serde_json::json;
+
+    #[test]
+    fn containing_thread_selects_only_requested_post() {
+        let feed = json!({"containing_thread": {"thread_items": [
+            {"post": {"code": "other"}}, {"post": {"code": "wanted"}}
+        ]}, "reply_threads": [{"post": {"code": "missing"}}]});
+        assert_eq!(containing_post(&feed, "wanted").unwrap()["code"], "wanted");
+        assert!(containing_post(&feed, "missing").is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_media_endpoint_uses_identity_bound_conversation() {
+        let missing = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (root, server) = serve(vec![missing, reply(json!({
+            "containing_thread": {"thread_items": [{"post": carousel()["data"]["media"].clone()}]}
+        }))]);
+        let http = http("threads", root);
+        let endpoint = http.api(&format!("{ROOT}/api/v1/media/64/info/")).unwrap();
+        http.set_cookie(&endpoint, "sessionid=fixture; Path=/");
+        let files = media(extract(&http, Url::parse("https://www.threads.com/@zuck/post/BA").unwrap())).await;
+        assert_eq!(files.len(), 2);
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("GET /api/v1/text_feed/64/replies/ "));
+    }
 
     #[test]
     fn instagram_embed_requires_explicit_matching_first_party_post() {
